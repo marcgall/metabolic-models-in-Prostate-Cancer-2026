@@ -1,0 +1,671 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+## Setup
+
+```{r, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(irr)
+```
+
+```{r}
+output_folder <- "../results"
+
+if (!dir.exists(output_folder)) {
+  dir.create(output_folder)
+}
+```
+
+### Data
+
+Load metabolic data.
+
+```{r}
+combined_data <-  read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+There is a single NA value in Spermidine / Putrescine; we impute by median.
+
+```{r}
+# impute <-
+#   combined_data$`Spermidine / Putrescine` %>% median(na.rm = TRUE)
+# 
+# combined_data <-
+#   combined_data %>% mutate(`Spermidine / Putrescine` = case_when(
+#     is.na(`Spermidine / Putrescine`) ~ impute,
+#     TRUE ~ `Spermidine / Putrescine`
+#   ))
+#
+# write_tsv("../data/combined_data.tsv")
+```
+
+Handle duplicate sample IDs.
+
+```{r}
+dups <- 
+  combined_data %>% 
+  filter(ID %>% duplicated()) %>% 
+  select(ID) %>% 
+  pull()
+
+#Dropping the oldest sample
+dups_to_drop <- 
+  combined_data %>% 
+  filter(ID %in% dups) %>% 
+  select(ID, Date) %>% 
+  #filter(!is.na(Date)) %>% 
+  mutate(Date_format = as.Date(Date, "%d_%m_%Y")) %>% 
+  arrange(ID, Date_format) %>% 
+  distinct(ID, .keep_all = T)
+
+combined_data <- 
+  combined_data %>% 
+  anti_join(dups_to_drop, join_by("ID", "Date"))
+```
+
+Separately, making a set for running without deduplication (LOPO):
+
+```{r}
+combined_data_nodedup <- read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+Adding BMI; imputing if unavailable.
+
+```{r}
+combined_data_nodedup <- 
+  combined_data_nodedup %>% 
+  mutate(BMI = case_when(!is.na(Height) & !is.na(Weight) ~ Weight / (Height ^ 2),
+                          TRUE ~ NA_real_))
+
+print("Missing BMI values:")
+combined_data_nodedup$BMI |> is.na() |> sum()
+
+impute_BMI <-
+  combined_data_nodedup$BMI %>% median(na.rm = TRUE)
+
+combined_data_nodedup <-
+  combined_data_nodedup %>%
+  mutate(
+    BMI = case_when(is.na(BMI) ~ impute_BMI, TRUE ~ BMI),
+    BRCA_Status = factor(BRCA_Status, levels = c("BRCA-", "BRCA+"))
+  )
+```
+
+Separate clinical data
+
+```{r}
+clin_data <- 
+  combined_data %>% 
+  select(1:23, BRCA_Status)
+```
+
+List of features
+
+```{r}
+metabolite_meta <- read_csv("../data/metaboliteinfo.csv")
+metabolite_cols <- metabolite_meta$metabolitename
+```
+
+Risk scores:
+
+```{r}
+risk_scores <- 
+  readxl::read_excel("../data/Risk_Scores.xlsx")
+
+risk_cleaned <- 
+  risk_scores %>% 
+  filter(StudyID != "RGH0045") %>% #Known problematic duplicate
+  distinct(StudyID, .keep_all = TRUE) %>%
+  arrange(desc(prs451_444)) %>% 
+  distinct(StudyID, .keep_all = TRUE) %>% 
+  select(StudyID, prs451_444, prs451_444_pc, prs451_444_rr)
+
+risk_combined <- 
+  risk_cleaned %>% 
+  mutate(Prediction = if_else(prs451_444_pc >= 90, 1, 0) %>% as.factor(),
+         Prediction_Probability = prs451_444_pc / 100) %>% 
+  left_join(clin_data, join_by(StudyID == ID), relationship = "one-to-one")
+```
+
+## Questions
+
+### Average age gap between duplicate samples
+
+```{r}
+dups <- combined_data_nodedup$ID[combined_data_nodedup$ID |> duplicated()]
+
+df.timepoints <- 
+  combined_data_nodedup |> 
+  filter(ID %in% dups) |> 
+  arrange(ID) |> 
+  select(ID, PrCaDiagnosed, Date) |>
+  mutate(Date = Date |> dmy()) |> 
+  arrange(ID, Date) |>
+  group_by(ID) |> 
+  mutate(Date.seq = str_c("timepoint_", seq(n()))) |> 
+  ungroup() |> 
+  pivot_wider(names_from = Date.seq,
+              values_from = Date) |> 
+  mutate(timepoint.diff = timepoint_2 - timepoint_1)
+
+df.timepoints |> 
+  summarise(mean = mean(timepoint.diff),
+            sd = sd(timepoint.diff))
+```
+
+
+### No significant difference in age, PSA, or Gleason Grade 
+
+```{r}
+clin_data |> 
+  filter(Study == "IMPACT") |> 
+  group_by(GeneticStatus) |> 
+  summarise(mean = mean(AgeAtPSA),
+            sd = sd(AgeAtPSA))
+
+clin_data |> 
+  filter(Study == "IMPACT") |> 
+  group_by(GeneticStatus) |> 
+  summarise(mean = mean(PSAResult),
+            sd = sd(PSAResult))
+
+
+clin_data |> 
+  filter(Study == "IMPACT") |> 
+  group_by(GeneticStatus) |> 
+  summarise(mean = mean(DxGleasonTotal, na.rm = TRUE),
+            sd = sd(DxGleasonTotal, na.rm = TRUE))
+
+```
+
+
+```{r}
+aov(AgeAtPSA ~ GeneticStatus, data = clin_data |> filter(Study == "IMPACT")) |> summary()
+
+aov(PSAResult ~ GeneticStatus, data = clin_data |> filter(Study == "IMPACT")) |> summary()
+
+aov(DxGleasonTotal ~ GeneticStatus, data = clin_data |> filter(Study == "IMPACT")) |> summary()
+```
+
+
+### Permutation Test
+
+#### IMPACT
+
+Scramble the class assignments to prove that we can destroy the model (ie get AUC_ROC = ~0.5)
+
+n=10
+
+```{r}
+df <- combined_data_nodedup
+study <- "IMPACT"
+output_tag <-  str_c("logreg_", study)
+out <- outdir
+
+perm.avgr <- vector(mode = "numeric", length = 10)
+
+for (i in 1:10) {
+  set.seed(i)
+  
+  ##### Addition: Upsampling
+  upSample(df, df$PrCaDiagnosed)
+  
+  ##### Here I permute the class.
+  df$PrCaDiagnosed <- df$PrCaDiagnosed %>% sample()
+  
+  splits <-
+    df %>%
+    filter(Study == study) %>%
+    select(ID, PrCaDiagnosed, all_of(metabolite_cols_noFrac)) %>%
+    initial_split(strata = PrCaDiagnosed)
+  
+  train_data <- training(splits)
+  test_data <- testing(splits)
+  
+  lr_mod <-
+    logistic_reg(penalty = tune(), mixture = 1) %>%
+    set_engine("glmnet")
+  
+  lr_rec <-
+    recipe(PrCaDiagnosed ~ ., data = train_data) %>%
+    update_role(ID, new_role = "ID") %>%
+    step_normalize() %>%  #scales and centers
+    step_nzv() #removes near single-variable predictors
+  
+  wflow <-
+    workflow() %>%
+    add_model(lr_mod) %>%
+    add_recipe(lr_rec)
+  
+  set.seed(1)
+  #Create tuning grid:
+  lr_grid <- grid_regular(penalty(), levels = 30)
+  #Define fold splits.
+  folds <- vfold_cv(train_data)
+  
+  res <-
+    wflow %>%
+    tune_grid(
+      resamples = folds,
+      grid = lr_grid,
+      control = control_grid(save_pred = TRUE),
+      #Saving prediction metrics
+      metrics = metric_set(roc_auc)
+    )
+  
+  res %>%
+    collect_metrics() %>%
+    ggplot(aes(x = penalty, y = mean)) +
+    geom_point() +
+    geom_line() +
+    ylab("Area under the ROC Curve") +
+    scale_x_log10(labels = scales::label_number())
+  
+  best_pen <-
+    res %>%
+    select_best(metric = "roc_auc")
+  
+  final_wf <-
+    wflow %>%
+    finalize_workflow(best_pen)
+  
+  final_fit <-
+    final_wf %>%
+    last_fit(splits)
+  
+  x <- 
+    final_fit %>%
+    collect_metrics() %>% 
+  filter(.metric == "roc_auc") %>% 
+  select(.estimate) %>% 
+  pull()
+  
+  perm.avgr[i] <- x
+  
+}
+
+perm.avgr %>% 
+  summary()
+
+perm.avgr %>% sd()
+
+```
+
+
+#### PROFILE
+
+n=10
+
+```{r}
+df <- combined_data
+study <- "PROFILE"
+output_tag <-  str_c("logreg_", study)
+out <- outdir
+
+perm.avgr <- vector(mode = "numeric", length = 10)
+
+for (i in 1:10) {
+  set.seed(i)
+  
+  ##### Addition: Upsampling
+  upSample(df, df$PrCaDiagnosed)
+  
+  ##### Here I permute the class.
+  df$PrCaDiagnosed <- df$PrCaDiagnosed %>% sample()
+  
+  splits <-
+    df %>%
+    filter(Study == study) %>%
+    select(ID, PrCaDiagnosed, all_of(metabolite_cols_noFrac)) %>%
+    initial_split(strata = PrCaDiagnosed)
+  
+  train_data <- training(splits)
+  test_data <- testing(splits)
+  
+  lr_mod <-
+    logistic_reg(penalty = tune(), mixture = 1) %>%
+    set_engine("glmnet")
+  
+  lr_rec <-
+    recipe(PrCaDiagnosed ~ ., data = train_data) %>%
+    update_role(ID, new_role = "ID") %>%
+    step_normalize() %>%  #scales and centers
+    step_nzv() #removes near single-variable predictors
+  
+  wflow <-
+    workflow() %>%
+    add_model(lr_mod) %>%
+    add_recipe(lr_rec)
+  
+  set.seed(1)
+  #Create tuning grid:
+  lr_grid <- grid_regular(penalty(), levels = 30)
+  #Define fold splits.
+  folds <- vfold_cv(train_data)
+  
+  res <-
+    wflow %>%
+    tune_grid(
+      resamples = folds,
+      grid = lr_grid,
+      control = control_grid(save_pred = TRUE),
+      #Saving prediction metrics
+      metrics = metric_set(roc_auc)
+    )
+  
+  res %>%
+    collect_metrics() %>%
+    ggplot(aes(x = penalty, y = mean)) +
+    geom_point() +
+    geom_line() +
+    ylab("Area under the ROC Curve") +
+    scale_x_log10(labels = scales::label_number())
+  
+  best_pen <-
+    res %>%
+    select_best(metric = "roc_auc")
+  
+  final_wf <-
+    wflow %>%
+    finalize_workflow(best_pen)
+  
+  final_fit <-
+    final_wf %>%
+    last_fit(splits)
+  
+  x <- 
+    final_fit %>%
+    collect_metrics() %>% 
+  filter(.metric == "roc_auc") %>% 
+  select(.estimate) %>% 
+  pull()
+  
+  perm.avgr[i] <- x
+  
+}
+
+```
+
+```{r}
+perm.avgr %>% 
+  summary()
+
+perm.avgr %>% sd()
+```
+
+
+## Clinical Table
+
+### Get summary
+
+Now get the output table format.
+Basically, get all the groupings and do my summary.
+
+Groupings are: Cohort, Diagnosis and then BRCA status and Gleason, where I am asked to get both ALL and sub type.
+
+I'll take both PSAResult and DxPSA and let them debate which one to take (since I didnt get an answer)
+
+
+```{r}
+clin_data %>% 
+  group_by(Study, PrCaDiagnosed) %>% 
+  summarise(age_mean = mean(AgeAtPSA) %>% round(digits = 1), 
+            age_sd = sd(AgeAtPSA) %>% round(digits = 1),
+            PSAResul_mean = mean(PSAResult, na.rm = TRUE) %>% round(digits = 1), 
+            PSAResult_sd = sd(PSAResult, na.rm = TRUE) %>% round(digits = 1),
+            DxPSA_mean = mean(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            DxPSA_sd = sd(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            n = n(),
+            BMI_mean = mean(BMI, na.rm = TRUE) %>% round(digits = 1), 
+            BMI_sd = sd(BMI, na.rm = TRUE) %>% round(digits = 1),
+            .groups = "drop") %>% 
+  mutate(age = str_c(age_mean, age_sd, sep = "±"),
+         PSAResult = str_c(PSAResul_mean, PSAResult_sd, sep = "±"),
+         DxPSA = str_c(DxPSA_mean, DxPSA_sd, sep = "±"),
+         BMI = str_c(BMI_mean, BMI_sd, sep = "±")) %>% 
+  select(Study, PrCaDiagnosed, n, age, PSAResult, DxPSA, BMI) |> 
+  write_tsv("WorkingFiles/August26/tables/Clinical/top_level.tsv")
+```
+
+```{r}
+clin_data %>% 
+  group_by(Study, PrCaDiagnosed, BRCAStatus) %>% 
+  summarise(age_mean = mean(AgeAtPSA) %>% round(digits = 1), 
+            age_sd = sd(AgeAtPSA) %>% round(digits = 1),
+            PSAResul_mean = mean(PSAResult, na.rm = TRUE) %>% round(digits = 1), 
+            PSAResult_sd = sd(PSAResult, na.rm = TRUE) %>% round(digits = 1),
+            DxPSA_mean = mean(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            DxPSA_sd = sd(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            n = n(),
+            BMI_mean = mean(BMI, na.rm = TRUE) %>% round(digits = 1), 
+            BMI_sd = sd(BMI, na.rm = TRUE) %>% round(digits = 1),
+            .groups = "drop") %>% 
+  mutate(age = str_c(age_mean, age_sd, sep = "±"),
+         PSAResult = str_c(PSAResul_mean, PSAResult_sd, sep = "±"),
+         DxPSA = str_c(DxPSA_mean, DxPSA_sd, sep = "±"),
+         BMI = str_c(BMI_mean, BMI_sd, sep = "±")) %>% 
+  select(Study, PrCaDiagnosed, BRCAStatus, n, age, PSAResult, DxPSA, BMI) |> 
+  write_tsv("WorkingFiles/August26/tables/Clinical/BRCA.tsv")
+```
+
+
+```{r}
+clin_data %>% 
+  group_by(Study, PrCaDiagnosed, BRCAStatus, DxGleasonTotal) %>% 
+  summarise(age_mean = mean(AgeAtPSA) %>% round(digits = 1), 
+            age_sd = sd(AgeAtPSA) %>% round(digits = 1),
+            PSAResul_mean = mean(PSAResult, na.rm = TRUE) %>% round(digits = 1), 
+            PSAResult_sd = sd(PSAResult, na.rm = TRUE) %>% round(digits = 1),
+            DxPSA_mean = mean(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            DxPSA_sd = sd(DxPSA, na.rm = TRUE) %>% round(digits = 1), 
+            n = n(),
+            BMI_mean = mean(BMI, na.rm = TRUE) %>% round(digits = 1), 
+            BMI_sd = sd(BMI, na.rm = TRUE) %>% round(digits = 1),
+            .groups = "drop") %>% 
+  mutate(age = str_c(age_mean, age_sd, sep = "±"),
+         PSAResult = str_c(PSAResul_mean, PSAResult_sd, sep = "±"),
+         DxPSA = str_c(DxPSA_mean, DxPSA_sd, sep = "±"),
+         BMI = str_c(BMI_mean, BMI_sd, sep = "±")) %>% 
+  select(Study, PrCaDiagnosed, BRCAStatus, DxGleasonTotal, n, age, PSAResult, DxPSA, BMI) |> 
+  write_tsv("WorkingFiles/August26/tables/Clinical/Gleason.tsv")
+```
+
+
+## Recompute Stats at 90%
+
+(Need the metrics saved as an rds.)
+
+```{r}
+versions.metrics <- readRDS("WorkingFiles/all_model_metrics.rds")
+```
+
+```{r}
+v5.data <- versions.metrics |>
+  filter(id == "paper_v5") |>
+  select(id, model, data)
+
+#v5.data$data[[1]]$Prediction_Probability |> summary()
+```
+
+
+
+```{r}
+metrics.90 <-
+  map2(v5.data$model, v5.data$data, function(model, data) {
+    x <-
+      data |>
+      mutate(
+      Prediction = if_else(Prediction_Probability >= .9, 1, 0) |> as.factor(),
+      Truth = PrCaDiagnosed |> as.factor()
+    )
+
+      #Get ROC_AUC
+    proc <-
+    roc(x$PrCaDiagnosed,
+        x$Prediction_Probability,
+        ci = TRUE)
+    
+    cm <-
+    confusionMatrix(x$Prediction, x$Truth, "1")
+
+    stats <-
+    c(cm$overall["Accuracy"], cm$byClass) %>%
+    enframe() %>%
+    pivot_wider() %>%
+    mutate(
+      model = model
+    ) %>%
+     mutate(
+      "ROC AUC (95% CI)" = str_c(proc$auc |> round(2), " (", proc$ci[1] |> round(2), "-", proc$ci[3] |> round(2), ")"),
+      "ROC AUC lower" = proc$ci[1],
+      "ROC AUC upper" = proc$ci[3],
+      "Likelihood Ratio Pos" = Sensitivity / (1 - Specificity),
+      "Likelihood Ratio Neg" = (1 - Sensitivity) / Specificity
+    ) |>
+      select(model, `ROC AUC (95% CI)`, Accuracy, Sensitivity, Specificity, `Pos Pred Value`, `Neg Pred Value`, F1, `Likelihood Ratio Pos`, `Likelihood Ratio Neg`)
+
+    return(stats)
+  }) |>
+  list_rbind()
+
+metrics.90 |>
+  write_tsv("WorkingFiles/August26/tables/metrics/metrics90.tsv")
+```
+
+
+## Get correlation of duplicate samples.
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup"
+model_tag <-  "LogReg"
+output_folder <-  "../results"
+pred <- read_tsv(str_c("../results/CollectedStats/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+dups <- pred$ID[pred$ID %>% duplicated()]
+
+pred.d <- 
+  pred %>% 
+  filter(ID %in% dups) %>% 
+  group_by(ID) %>% 
+  mutate(Index = 1:n()) %>% 
+  ungroup()
+
+df.d <- 
+  combined_data_nodedup %>% 
+  filter(ID %in% dups) %>%
+  select(1:27) %>% 
+  mutate(Date = Date %>% dmy()) %>% 
+  group_by(ID) %>% 
+  mutate(Index = 1:n()) %>% 
+  ungroup() %>% 
+  select(ID, Index, Date, everything())
+
+df.dp <- 
+  pred.d %>% 
+  select(ID, Index, Prediction_Probability, Prediction, Correct_Prediction) %>% 
+  left_join(df.d, by = join_by(ID, Index)) %>% 
+  select(ID, Date, Prediction_Probability, everything())
+
+### Add timepoint column
+
+df.dp <- 
+  df.dp %>% 
+  arrange(ID, Date) %>% 
+  group_by(ID) %>% 
+  mutate(Timepoint = 1:n() %>% as.factor()) %>% 
+  ungroup()
+```
+
+```{r}
+df.dp |> 
+  write_tsv("../results/Multi_Timepoints/data.tsv")
+```
+
+```{r}
+df.dp %>% 
+  ggplot() + 
+  aes(x = Timepoint, y = Prediction_Probability) +
+  geom_point(aes(group = ID, color = PrCaDiagnosed), alpha = 0.9) +
+  geom_line(aes(group = ID, color = PrCaDiagnosed), alpha = 0.9) +
+  labs(title = "Comparison of predictions patients with two timepoints", subtitle = "Individual points (IMPACT)", caption = "95% confidence intervals")
+
+df.dp %>% 
+  group_by(PrCaDiagnosed, Timepoint) %>% 
+  summarise(Prediction = sum(Prediction_Probability),
+            sd = sd(Prediction_Probability),
+            sem = sd(Prediction_Probability) / sqrt(length(Prediction_Probability))) %>%
+  ungroup() %>% 
+  mutate(ci = 1.96 * sem) %>% 
+  ggplot() +
+  aes(x = Timepoint, y = Prediction) +
+  geom_errorbar(aes(ymin=Prediction-ci, ymax=Prediction+ci), colour="black", width=.1, alpha = 0.4) +
+  geom_point(aes(group = PrCaDiagnosed, color = PrCaDiagnosed), alpha = 1) +
+  geom_line(aes(group = PrCaDiagnosed, color = PrCaDiagnosed), alpha = 1) +
+  labs(title = "Comparison of predictions patients with two timepoints", subtitle = "Average Trend (IMPACT)", caption = "95% confidence intervals")
+```
+
+Get Correlation:
+
+```{r}
+x <- 
+  df.dp %>% 
+  filter(Timepoint == 1)  %>% 
+  pull(Prediction_Probability)
+
+y <- 
+  df.dp %>% 
+  filter(Timepoint == 2) %>% 
+  pull(Prediction_Probability)
+
+cor <- cor(x, y, method = "spearman")
+
+cor
+```
+
+Spearman correlation is 0.58
+
+```{r}
+df.dp |> 
+  pivot_wider(id_cols = c(ID, PrCaDiagnosed), names_from = Index, values_from = Prediction_Probability) |> 
+  rename(Timepoint1 = `1`,
+         Timepoint2 = `2`) |> 
+  ggplot() +
+  geom_point(aes(x = Timepoint1, y = Timepoint2)) +
+  stat_cor(aes(x = Timepoint1, y = Timepoint2), method = "spearman") +
+  #annotate("text", x = 0.05, y = 0.9, label= "Cor = 0.58") +
+  labs(title = "Correlation of Predictions From Two-Timepoint Samples", subtitle = "Spearman Correlation", x = "Cancer Prediction Probability of Timepoint 1 (%)", y = "Cancer Prediction Probability of Timepoint 2 (%)") +
+  theme_bw()
+
+```
+
+Intraclass Correlation Coefficient (ICC) before.
+
+```{r}
+df.pivotTimepoints <- 
+  df.dp |> 
+  pivot_wider(id_cols = c(ID, PrCaDiagnosed), names_from = Index, values_from = Prediction_Probability) |> 
+  rename(Timepoint1 = `1`,
+         Timepoint2 = `2`)
+```
+
+```{r}
+df.pivotTimepoints |> 
+  select(contains("Timepoint")) |> 
+  icc(model = "oneway")
+
+#model = oneway: default, row effects are random (which they are)
+#type = consistency by default; only thing I CAN compute with model = oneway.
+#(Two-way would applicable if we had more raters: we only have 2 timepoints here to consider and the order is NOT random).
+#unit=single; only set to average if the units of analysis are themselves means of other measures.
+```
+
+ICC = 0.58
+95%-Confidence Interval for ICC Population Values:
+  0.415 < ICC < 0.71
+  
+F-test highly significant.

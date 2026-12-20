@@ -1,0 +1,263 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+Obtain the features from EPIC and compare to our set.
+
+https://pubmed.ncbi.nlm.nih.gov/39378119/
+
+```{r}
+library(tidyverse)
+library(patchwork)
+```
+
+***
+
+I manually matched the features.
+
+```{r}
+joining_table <-
+  read_tsv("../data/EPIC/manual_joining_table.csv") |> 
+  select(-features_EPIC_notInIMPACT)
+```
+
+Now, I'll want to have my features and then match it to all the 10 ones from EPIC.
+
+```{r}
+impact <- read_tsv("../results/allFeatures_IMPACT_sorted.tsv") |> select(-contains("PROFILE"))
+```
+
+```{r}
+EPIC1 <- readxl::read_excel("../data/EPIC/IJC-156-943-s003.xlsx", sheet = "Table S1", skip = 2)
+```
+
+Are they concordant?
+
+Just like for our coefficients, a POSITIVE coefficient means that the metabolic feature is linked to predicting disease.
+
+```{r}
+df.1 <- 
+  impact |> 
+  left_join(joining_table, join_by(feature == feature_IMPACT)) |> 
+  left_join(EPIC1, join_by(feature_EPIC == Metabolite)) |> 
+  mutate(concordance = case_when(OR |> is.na() ~ NA_character_,
+                                 meanEstimate_IMPACT > 0 & OR > 1 ~ "Concordant",
+                                 meanEstimate_IMPACT < 0 & OR < 1 ~ "Concordant",
+                                 OR |> is.na() ~ NA_character_,
+                                 meanEstimate_IMPACT == 0 ~ NA_character_,
+                                 TRUE ~ "Discordant"))
+         
+```
+
+Which features do not match?
+
+```{r}
+# EPIC1 |> 
+#   anti_join(impact, join_by(Metabolite == feature))
+```
+
+(We're interested in concordance for the ones that we set to 0. There are a very small number of features in EPIC where OR = 1 but we have so many more.)
+
+```{r}
+impact.join <- 
+  impact |> 
+  left_join(joining_table, join_by(feature == feature_IMPACT))
+
+EPIC.tables <- str_c("Table S", 1:10)
+names(EPIC.tables) <- c("Table S1: Overall prostate cancer by ≤10 years of follow-up time",
+                        "Table S2: Overall prostate cancer by > 10 years of follow-up time",
+                        "Table S3: Advanced prostate cancer",
+                        "Table S4: Advanced prostate cancer by ≤10 years of follow-up time",
+                        "Table S5: Advanced prostate cancer by > 10 years of follow-up time",
+                        "Table S6: Aggressive prostate cancer",
+                        "Table S7: Aggressive prostate cancer by ≤10 years of follow-up time",
+                        "Table S8: Aggressive prostate cancer by > 10 years of follow-up time",
+                        "Table S9: High grade prostate cancer",
+                        "Table S10: Prostate cancer death")
+
+EPIC <- imap(EPIC.tables, \(x, i) {readxl::read_excel("../data/EPIC/IJC-156-943-s003.xlsx", sheet = x, skip = 2) |> 
+    left_join(impact.join, y = _, join_by(feature_EPIC == Metabolite)) |> 
+    mutate(concordance = case_when(OR |> is.na() ~ NA_character_,
+                                 meanEstimate_IMPACT > 0 & OR > 1 ~ "Concordant",
+                                 meanEstimate_IMPACT < 0 & OR < 1 ~ "Concordant",
+                                 OR |> is.na() ~ NA_character_,
+                                 meanEstimate_IMPACT == 0 ~ NA_character_,
+                                 TRUE ~ "Discordant")) |> 
+    mutate(table = i,
+           table.S = table |> str_extract("S\\d+")) |> 
+    select(feature, meanEstimate_IMPACT, frequency_IMPACT, OR, concordance, everything())
+  })
+
+EPIC.concord <- 
+  map2(EPIC, 1:length(EPIC), \(x, i) {
+  x |> 
+    transmute("S{i}_concordance" := concordance,
+              "S{i}_OR" := OR)
+}) |> 
+  bind_cols() |> 
+  bind_cols(EPIC[[1]] |> select(feature, meanEstimate_IMPACT, frequency_IMPACT)) |> 
+  select(feature, meanEstimate_IMPACT, frequency_IMPACT, contains("concordance"), everything())
+
+dir.create("../results/EPIC_concordance", showWarnings = FALSE)
+
+EPIC.concord |> 
+  write_tsv("../results/EPIC_concordance/combined_EPIC_concordance.tsv")
+```
+
+```{r}
+EPIC.pivot <- 
+  EPIC.concord |> 
+  pivot_longer(cols = c(contains("concordance"), contains("OR")),
+               names_to = c("index", ".value"),
+               names_pattern = "^(S\\d+)_(.+)$")
+
+EPIC.pivot <- 
+  EPIC.pivot |> 
+  mutate(concordance = factor(concordance, c("Discordant", "Concordant"),),
+         index = factor(index, str_c("S", 1:10)))
+```
+
+### Plotting
+
+```{r}
+stable.names <- c("S1: Overall prostate cancer by ≤10 years of follow-up time",
+                        "S2: Overall prostate cancer by > 10 years of follow-up time",
+                        "S3: Advanced prostate cancer",
+                        "S4: Advanced prostate cancer by ≤10 years of follow-up time",
+                        "S5: Advanced prostate cancer by > 10 years of follow-up time",
+                        "S6: Aggressive prostate cancer",
+                        "S7: Aggressive prostate cancer by ≤10 years of follow-up time",
+                        "S8: Aggressive prostate cancer by > 10 years of follow-up time",
+                        "S9: High grade prostate cancer",
+                        "S10: Prostate cancer death")
+```
+
+We will consider concordance in features that EPIC lists at >0.05 or 0.2 FDR p-value.
+
+```{r}
+EPIC.concord.sig <- 
+  map2(EPIC, 1:length(EPIC), \(x, i) {
+  x |> 
+    transmute("S{i}_concordance" := concordance,
+              "S{i}_OR" := OR,
+              "S{i}_Pval" := `P-value2`,
+              "S{i}_Padj" := Padj2)
+}) |> 
+  bind_cols() |> 
+  bind_cols(EPIC[[1]] |> select(feature, meanEstimate_IMPACT, frequency_IMPACT)) |> 
+  select(feature, meanEstimate_IMPACT, frequency_IMPACT, contains("concordance"), everything())
+
+```
+
+
+```{r}
+EPIC.pivot.sig <- 
+  EPIC.concord.sig |> 
+  pivot_longer(cols = c(contains("concordance"), contains("OR"), contains("Pval"), contains("Padj")),
+               names_to = c("index", ".value"),
+               names_pattern = "^(S\\d+)_(.+)$")
+
+EPIC.pivot.sig <- 
+  EPIC.pivot.sig |> 
+  mutate(concordance = case_when(is.na(concordance) & is.na(OR) ~ "Missing Feature (EPIC)",
+                                 is.na(frequency_IMPACT) ~ "Frequency >1% (Metab)",
+                                 is.na(concordance) ~ "Coef=0 (Metab)",
+                                 TRUE ~ concordance))
+
+EPIC.pivot.sig <- 
+  EPIC.pivot.sig |> 
+  mutate(concordance = factor(concordance, c("Discordant", "Concordant", "Missing Feature (EPIC)", "Frequency >1% (Metab)", "Coef=0 (Metab)"),),
+         index = factor(index, str_c("S", 1:10)))
+```
+
+Getting the list of features:
+
+```{r}
+feat <- read_tsv("../results/allFeatures_IMPACT_sorted.tsv")
+
+feat <- 
+  feat |>
+  filter(frequency_IMPACT >= 0.95) |> 
+  mutate(abs = meanEstimate_IMPACT |> abs()) |> 
+  arrange(desc(abs)) |> 
+  select(-abs)
+
+feat |> write_tsv("../results/allFeatures_IMPACT_sortedbyEstimate.tsv")
+```
+
+Change labels.
+
+```{r}
+epic.labels <- c("Overall PC <= 10yrs", "Overall PC > 10yrs", "Adv. PC", "Adv. PC <= 10yrs", "Adv. PC > 10yrs", "Agg. PC", "Agg. PC <= 10yrs", "Agg. PC > 10yrs", "High Grade PC", "PC Death")
+
+names(epic.labels) <- str_c("S", 1:10)
+
+EPIC.pivot.sig <- 
+  epic.labels |> 
+  enframe("index", "label") |> 
+  mutate(label = factor(label, epic.labels)) |> 
+  left_join(EPIC.pivot.sig, y = _, join_by(index))
+```
+
+```{r}
+feat_order <- feat$feature
+
+EPIC.pivot.sig <- 
+  EPIC.pivot.sig |> 
+  mutate(feature = factor(feature, feat_order))
+```
+
+Using a trick to use an unused aestetic to add a custom legend.
+https://aosmith.rbind.io/2020/07/09/ggplot2-override-aes/
+
+```{r}
+con.col2 <- c("Concordant (padj<0.20)" = "#006d2c", "Concordant (pval<0.05)" = "#238b45", "Concordant (pval<0.20)" = "#41ab5d", "Discordant (pval<0.20)" = "#4292c6")
+
+p1 <- 
+  EPIC.pivot.sig |> 
+  #Filter out with the least strict set of interest
+  filter(frequency_IMPACT >= 0.95,
+         Pval < 0.20) |> 
+  #Make categories for coloring
+  mutate(concordance.cat = case_when(Padj < 0.20 ~ "padj<0.20",
+                                     Pval < 0.05 ~ "pval<0.05",
+                                     Pval < 0.20 ~ "pval<0.20",
+                                     TRUE ~ "ERROR") |> factor(levels = c("padj<0.20", "pval<0.05", "pval<0.20")),
+         concordance.col = str_c(concordance, " (", concordance.cat, ")"), 
+         concordance = factor(concordance, levels = c("Concordant", "Discordant"))) |> 
+  mutate(feature = factor(feature, feature |> unique() |> rev())) |>
+  ggplot() +
+  aes(x = label, y = feature, color = concordance.col, size = concordance.cat, alpha = concordance) +
+  geom_point() + #color = concordance
+  scale_color_manual(values = con.col2, guide = "none") +
+  #scale_color_manual(values = c(Discordant = "#2c7fb8", Concordant = "#2ca25f")) +
+  scale_size_manual(values = c("padj<0.20" = 6, "pval<0.05" = 5, "pval<0.20" = 3)) +
+  scale_alpha_manual(values = c(1, 1),
+                     breaks = c("Concordant", "Discordant")) +
+  labs(#title = "Concordance between features in IMPACT and EPIC",  #removing the title.
+       x = "Feature Risk in EPIC", y = "Metabolic Feature", alpha = "Concordance", size = "Significance\n(in EPIC)", caption = "Features with > 0.95% frequency in IMPACT") +
+    theme_bw() +
+    guides(size = guide_legend(order = 2),
+         alpha = guide_legend(order = 1, override.aes = list(size = 4, color = c("#41ab5d", "#4292c6")))) +
+  theme(axis.text.x = element_text(angle = 37, vjust = 1, hjust = 1))
+
+b <- 
+  EPIC.pivot.sig |> 
+  filter(frequency_IMPACT >= 0.95,
+         Pval < 0.20) |>  
+  mutate(feature = factor(feature, feature |> unique() |> rev()),
+         meanEstimateAbs = abs(meanEstimate_IMPACT),
+         sign = if_else(meanEstimate_IMPACT > 0, "Positive", "Negative") |> factor(levels = c("Positive", "Negative"))) |> 
+  ggplot() +
+  geom_segment(aes(x=feature, xend=feature, y=0, yend=meanEstimateAbs)) +
+  geom_point(aes(x = feature, y = meanEstimateAbs, color = sign), size  = 3) +
+  coord_flip() +
+  labs(title = "", y = "Metabolic Model Coefficient", x = "Metabolic Feature", color = "Sign") +
+    theme_bw()
+  
+p1 + b + plot_layout(widths = c(3, 1), guides = "collect", axes = "collect")
+ggsave("../results/FeatureConcordance_combined.png")
+ggsave("../results/FeatureConcordance_combined.pdf")
+```
+

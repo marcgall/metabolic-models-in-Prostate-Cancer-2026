@@ -1,0 +1,498 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+output_folder <- "../results"
+
+if (!dir.exists(output_folder)) {
+  dir.create(output_folder)
+}
+```
+
+### Data
+
+Load metabolic data.
+
+```{r}
+combined_data <-  read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+There is a single NA value in Spermidine / Putrescine; we impute by median.
+
+```{r}
+# impute <-
+#   combined_data$`Spermidine / Putrescine` %>% median(na.rm = TRUE)
+# 
+# combined_data <-
+#   combined_data %>% mutate(`Spermidine / Putrescine` = case_when(
+#     is.na(`Spermidine / Putrescine`) ~ impute,
+#     TRUE ~ `Spermidine / Putrescine`
+#   ))
+#
+# write_tsv("../data/combined_data.tsv")
+```
+
+Handle duplicate sample IDs.
+
+```{r}
+dups <- 
+  combined_data %>% 
+  filter(ID %>% duplicated()) %>% 
+  select(ID) %>% 
+  pull()
+
+#Dropping the oldest sample
+dups_to_drop <- 
+  combined_data %>% 
+  filter(ID %in% dups) %>% 
+  select(ID, Date) %>% 
+  #filter(!is.na(Date)) %>% 
+  mutate(Date_format = as.Date(Date, "%d_%m_%Y")) %>% 
+  arrange(ID, Date_format) %>% 
+  distinct(ID, .keep_all = T)
+
+combined_data <- 
+  combined_data %>% 
+  anti_join(dups_to_drop, join_by("ID", "Date"))
+```
+
+Separately, making a set for running without deduplication (LOPO):
+
+```{r}
+combined_data_nodedup <- read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+Adding BMI; imputing if unavailable.
+
+```{r}
+combined_data_nodedup <- 
+  combined_data_nodedup %>% 
+  mutate(BMI = case_when(!is.na(Height) & !is.na(Weight) ~ Weight / (Height ^ 2),
+                          TRUE ~ NA_real_))
+
+print("Missing BMI values:")
+combined_data_nodedup$BMI |> is.na() |> sum()
+
+impute_BMI <-
+  combined_data_nodedup$BMI %>% median(na.rm = TRUE)
+
+combined_data_nodedup <-
+  combined_data_nodedup %>%
+  mutate(
+    BMI = case_when(is.na(BMI) ~ impute_BMI, TRUE ~ BMI),
+    BRCA_Status = factor(BRCA_Status, levels = c("BRCA-", "BRCA+"))
+  )
+```
+
+Separate clinical data
+
+```{r}
+clin_data <- 
+  combined_data %>% 
+  select(1:23, BRCA_Status)
+```
+
+List of features
+
+```{r}
+metabolite_meta <- read_csv("data/metaboliteinfo.csv")
+metabolite_cols <- metabolite_meta$metabolitename
+```
+
+Risk scores:
+
+```{r}
+risk_scores <- 
+  readxl::read_excel("../data/Risk_Scores.xlsx")
+
+risk_cleaned <- 
+  risk_scores %>% 
+  filter(StudyID != "RGH0045") %>% #Known problematic duplicate
+  distinct(StudyID, .keep_all = TRUE) %>%
+  arrange(desc(prs451_444)) %>% 
+  distinct(StudyID, .keep_all = TRUE) %>% 
+  select(StudyID, prs451_444, prs451_444_pc, prs451_444_rr)
+
+risk_combined <- 
+  risk_cleaned %>% 
+  mutate(Prediction = if_else(prs451_444_pc >= 90, 1, 0) %>% as.factor(),
+         Prediction_Probability = prs451_444_pc / 100) %>% 
+  left_join(clin_data, join_by(StudyID == ID), relationship = "one-to-one")
+```
+
+### Heatmap
+
+```{r}
+dir.create("../results/heatmaps")
+```
+
+
+```{r}
+m1 <- 
+  combined_data_risk %>% 
+  select(all_of(metabolite_cols)) %>% 
+  data.matrix()
+
+rownames(m1) <- combined_data_risk$StudyID
+
+#normalize (by column)
+m1 <- scale(m1)
+
+#Transpose (but OBS on the annotations)
+m1 <- t(m1)
+
+#Make annotations:
+
+col_BMI <- with(combined_data_risk, 
+                colorRamp2(c(min(BMI, na.rm = T), median(BMI, na.rm = T), max(BMI, na.rm = T)), 
+                           c("#ffffcc", "#41b6c4", "#0c2c84")))
+
+col_AgeAtPSA <- with(combined_data_risk, 
+                colorRamp2(c(min(AgeAtPSA, na.rm = T), median(AgeAtPSA, na.rm = T), max(AgeAtPSA, na.rm = T)), 
+                           c("#ffffcc", "#78c679", "#005a32")))
+
+col_DxPSA <- with(combined_data_risk, 
+                colorRamp2(c(min(DxPSA, na.rm = T), median(DxPSA, na.rm = T), max(DxPSA, na.rm = T)), 
+                           c("#f2f0f7", "#9e9ac8", "#4a1486")))
+
+col_PRS_pc <- with(combined_data_risk, 
+                colorRamp2(c(min(PRS_pc, na.rm = T), median(PRS_pc, na.rm = T), max(PRS_pc, na.rm = T)), 
+                           c("#feedde", "#fd8d3c", "#8c2d04")))
+
+h_anno <- with(
+  combined_data_risk,
+  HeatmapAnnotation(
+    PrCaDiagnosed = PrCaDiagnosed,
+    GeneticStatus = GeneticStatus,
+    BMI = BMI,
+    AgeAtPSA = AgeAtPSA,
+    DxPSA = DxPSA,
+    PRS_pc = PRS_pc,
+    col = list(
+      PrCaDiagnosed = c("0" = "#d4b9da", "1" = "#ce1256"),
+      GeneticStatus = c("BRCA1-" = "#fef0d9",
+                        "BRCA2-" = "#fdd49e",
+                        "BRCA1+" = "#d7301f",
+                        "BRCA2+" = "#990000"),
+      BMI = col_BMI,
+      AgeAtPSA = col_AgeAtPSA,
+      DxPSA = col_DxPSA,
+      PRS_pc = col_PRS_pc
+    ),
+    annotation_name_side = "left"
+  )
+)
+
+h1 <- Heatmap(m1,
+              name = "Metabolites,\nNormalized",
+        show_row_names = FALSE,
+        show_column_names = FALSE,
+        column_split = combined_data_risk$Study,
+        bottom_annotation = h_anno,
+        row_title = "Metabolites")
+```
+
+
+```{r}
+png("../results/heatmaps/heatmap.png",
+    width   = 10,      # width in inches
+    height  = 8,       # height in inches
+    units   = "in",    # units: "in", "cm", "mm", "px"
+    res     = 300,     # resolution in DPI (300 = print quality)
+    bg      = "white") # background color
+h1
+dev.off()
+```
+
+```{r}
+h2 <- Heatmap(m1,
+        show_row_names = TRUE,
+        show_column_names = FALSE,
+        column_split = combined_data_risk$Study,
+        bottom_annotation = h_anno,
+        name = "Metabolites,\nNormalized",
+        row_names_gp = gpar(fontsize = 2.5),
+        row_title = "Metabolites")
+
+png("../results/heatmaps/heatmap_rowlabels.png",
+    width   = 10,      # width in inches
+    height  = 8,       # height in inches
+    units   = "in",    # units: "in", "cm", "mm", "px"
+    res     = 300,     # resolution in DPI (300 = print quality)
+    bg      = "white") # background color
+h2
+dev.off()
+```
+
+
+### Extras
+
+Cancer participants only:
+
+```{r}
+h.data <- combined_data_risk %>% 
+  filter(PrCaDiagnosed == 1)
+
+m1 <- 
+  h.data %>% 
+  select(all_of(metabolite_cols)) %>% 
+  data.matrix()
+
+rownames(m1) <- h.data$StudyID
+
+#normalize (by column)
+m1 <- scale(m1)
+
+#Transpose (but OBS on the annotations)
+m1 <- t(m1)
+
+#Make annotations:
+
+col_BMI <- with(h.data, 
+                colorRamp2(c(min(BMI, na.rm = T), median(BMI, na.rm = T), max(BMI, na.rm = T)), 
+                           c("#ffffcc", "#41b6c4", "#0c2c84")))
+
+col_AgeAtPSA <- with(h.data, 
+                colorRamp2(c(min(AgeAtPSA, na.rm = T), median(AgeAtPSA, na.rm = T), max(AgeAtPSA, na.rm = T)), 
+                           c("#ffffcc", "#78c679", "#005a32")))
+
+col_DxPSA <- with(h.data, 
+                colorRamp2(c(min(DxPSA, na.rm = T), median(DxPSA, na.rm = T), max(DxPSA, na.rm = T)), 
+                           c("#f2f0f7", "#9e9ac8", "#4a1486")))
+
+col_PRS_pc <- with(h.data, 
+                colorRamp2(c(min(PRS_pc, na.rm = T), median(PRS_pc, na.rm = T), max(PRS_pc, na.rm = T)), 
+                           c("#feedde", "#fd8d3c", "#8c2d04")))
+
+h_anno <- with(
+  h.data,
+  HeatmapAnnotation(
+    PrCaDiagnosed = PrCaDiagnosed,
+    GeneticStatus = GeneticStatus,
+    BMI = BMI,
+    AgeAtPSA = AgeAtPSA,
+    DxPSA = DxPSA,
+    PRS_pc = PRS_pc,
+    col = list(
+      PrCaDiagnosed = c("0" = "#d4b9da", "1" = "#ce1256"),
+      GeneticStatus = c("BRCA1-" = "#fef0d9",
+                        "BRCA2-" = "#fdd49e",
+                        "BRCA1+" = "#d7301f",
+                        "BRCA2+" = "#990000"),
+      BMI = col_BMI,
+      AgeAtPSA = col_AgeAtPSA,
+      DxPSA = col_DxPSA,
+      PRS_pc = col_PRS_pc
+    ),
+    annotation_name_side = "left"
+  )
+)
+
+h3 <- Heatmap(
+  m1,
+  name = "Metabolites,\nNormalized",
+  show_row_names = TRUE,
+  show_column_names = FALSE,
+  column_split = h.data$Study,
+  bottom_annotation = h_anno,
+  row_title = "Metabolites",
+  row_names_gp = gpar(fontsize = 2.5)
+)
+
+
+
+png("../results/heatmaps/heatmap_onlyCancer.png",
+    width   = 10,      # width in inches
+    height  = 8,       # height in inches
+    units   = "in",    # units: "in", "cm", "mm", "px"
+    res     = 300,     # resolution in DPI (300 = print quality)
+    bg      = "white") # background color
+draw(h3, column_title = "Cancer Diagnosed Only")
+dev.off()
+
+```
+
+Only non-cancer.
+
+```{r}
+h.data <- combined_data_risk %>% 
+  filter(PrCaDiagnosed == 0)
+
+m1 <- 
+  h.data %>% 
+  select(all_of(metabolite_cols)) %>% 
+  data.matrix()
+
+rownames(m1) <- h.data$StudyID
+
+#normalize (by column)
+m1 <- scale(m1)
+
+#Transpose (but OBS on the annotations)
+m1 <- t(m1)
+
+#Make annotations:
+
+col_BMI <- with(h.data, 
+                colorRamp2(c(min(BMI, na.rm = T), median(BMI, na.rm = T), max(BMI, na.rm = T)), 
+                           c("#ffffcc", "#41b6c4", "#0c2c84")))
+
+# col_AgeAtPSA <- with(h.data, 
+#                 colorRamp2(c(min(AgeAtPSA, na.rm = T), median(AgeAtPSA, na.rm = T), max(AgeAtPSA, na.rm = T)), 
+#                            c("#ffffcc", "#78c679", "#005a32")))
+
+# col_DxPSA <- with(h.data, 
+#                 colorRamp2(c(min(DxPSA, na.rm = T), median(DxPSA, na.rm = T), max(DxPSA, na.rm = T)), 
+#                            c("#f2f0f7", "#9e9ac8", "#4a1486")))
+
+col_PRS_pc <- with(h.data, 
+                colorRamp2(c(min(PRS_pc, na.rm = T), median(PRS_pc, na.rm = T), max(PRS_pc, na.rm = T)), 
+                           c("#feedde", "#fd8d3c", "#8c2d04")))
+
+h_anno <- with(
+  h.data,
+  HeatmapAnnotation(
+    PrCaDiagnosed = PrCaDiagnosed,
+    GeneticStatus = GeneticStatus,
+    BMI = BMI,
+    # AgeAtPSA = AgeAtPSA,
+    # DxPSA = DxPSA,
+    PRS_pc = PRS_pc,
+    col = list(
+      PrCaDiagnosed = c("0" = "#d4b9da", "1" = "#ce1256"),
+      GeneticStatus = c("BRCA1-" = "#fef0d9",
+                        "BRCA2-" = "#fdd49e",
+                        "BRCA1+" = "#d7301f",
+                        "BRCA2+" = "#990000"),
+      BMI = col_BMI,
+      # AgeAtPSA = col_AgeAtPSA,
+      # DxPSA = col_DxPSA,
+      PRS_pc = col_PRS_pc
+    ),
+    annotation_name_side = "left"
+  )
+)
+
+h3 <- Heatmap(
+  m1,
+  name = "Metabolites,\nNormalized",
+  show_row_names = TRUE,
+  show_column_names = FALSE,
+  column_split = h.data$Study,
+  bottom_annotation = h_anno,
+  row_title = "Metabolites",
+  row_names_gp = gpar(fontsize = 2.5)
+)
+
+
+
+png("../results/heatmaps/heatmap_onlyNoCancer.png",
+    width   = 10,      # width in inches
+    height  = 8,       # height in inches
+    units   = "in",    # units: "in", "cm", "mm", "px"
+    res     = 300,     # resolution in DPI (300 = print quality)
+    bg      = "white") # background color
+draw(h3, column_title = "No Cancer Diagnosed Only")
+dev.off()
+```
+
+Heatmap for ONLY IMPACT; grouped by BRCA.
+
+```{r}
+h.data <- combined_data_risk %>% 
+  filter(Study == "IMPACT")
+
+m1 <- 
+  h.data %>% 
+  select(all_of(metabolite_cols)) %>% 
+  data.matrix()
+
+rownames(m1) <- h.data$StudyID
+
+#normalize (by column)
+m1 <- scale(m1)
+
+#Transpose (but OBS on the annotations)
+m1 <- t(m1)
+
+#Make annotations:
+
+col_BMI <- with(h.data, 
+                colorRamp2(c(min(BMI, na.rm = T), median(BMI, na.rm = T), max(BMI, na.rm = T)), 
+                           c("#ffffcc", "#41b6c4", "#0c2c84")))
+
+col_AgeAtPSA <- with(h.data, 
+                colorRamp2(c(min(AgeAtPSA, na.rm = T), median(AgeAtPSA, na.rm = T), max(AgeAtPSA, na.rm = T)), 
+                           c("#ffffcc", "#78c679", "#005a32")))
+
+col_DxPSA <- with(h.data, 
+                colorRamp2(c(min(DxPSA, na.rm = T), median(DxPSA, na.rm = T), max(DxPSA, na.rm = T)), 
+                           c("#f2f0f7", "#9e9ac8", "#4a1486")))
+
+col_PRS_pc <- with(h.data, 
+                colorRamp2(c(min(PRS_pc, na.rm = T), median(PRS_pc, na.rm = T), max(PRS_pc, na.rm = T)), 
+                           c("#feedde", "#fd8d3c", "#8c2d04")))
+
+h_anno <- with(
+  h.data,
+  HeatmapAnnotation(
+    PrCaDiagnosed = PrCaDiagnosed,
+    GeneticStatus = GeneticStatus,
+    BMI = BMI,
+    AgeAtPSA = AgeAtPSA,
+    DxPSA = DxPSA,
+    PRS_pc = PRS_pc,
+    col = list(
+      PrCaDiagnosed = c("0" = "#d4b9da", "1" = "#ce1256"),
+      GeneticStatus = c("BRCA1-" = "#fef0d9",
+                        "BRCA2-" = "#fdd49e",
+                        "BRCA1+" = "#d7301f",
+                        "BRCA2+" = "#990000"),
+      BMI = col_BMI,
+      AgeAtPSA = col_AgeAtPSA,
+      DxPSA = col_DxPSA,
+      PRS_pc = col_PRS_pc
+    ),
+    annotation_name_side = "left"
+  )
+)
+
+h4 <- Heatmap(
+  m1,
+  name = "Metabolites,\nNormalized",
+  show_row_names = TRUE,
+  show_column_names = FALSE,
+  column_split = h.data$BRCA_Status,
+  bottom_annotation = h_anno,
+  row_title = "Metabolites",
+  row_names_gp = gpar(fontsize = 2.5)
+)
+
+
+
+png("../results/heatmaps/heatmap_IMPACT_BRCA.png",
+    width   = 10,      # width in inches
+    height  = 8,       # height in inches
+    units   = "in",    # units: "in", "cm", "mm", "px"
+    res     = 300,     # resolution in DPI (300 = print quality)
+    bg      = "white") # background color
+draw(h4, column_title = "IMPACT")
+dev.off()
+```
+
+
+
+
+
+
+
+
+
+
+
+
+

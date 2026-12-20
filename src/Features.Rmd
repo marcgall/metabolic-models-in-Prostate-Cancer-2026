@@ -1,0 +1,86 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+Here:
+
+Get the output features, then compare to EPIC.
+
+```{r}
+library(tidyverse)
+```
+
+```{r}
+feat.impact <- read_tsv("../results/CollectedStats/IMPACT_LOOCV_NoDedup_LogReg_coefficients.tsv")
+feat.profile <- read_tsv("../results/CollectedStats/PROFILE_LOOCV_NoDedup_LogReg_coefficients.tsv")
+
+feat <- 
+  bind_rows(feat.impact, feat.profile, .id = "study") |> 
+  mutate(study = if_else(study == 1, "IMPACT", "PROFILE"))
+```
+
+```{r}
+n.impact <- 211
+n.profile <- 144
+
+feat <- 
+  feat |> 
+  group_by(study) |> 
+  mutate(across(contains("Estimate"), \(x) round(x, 2)),
+         coefficient = if_else(study == "IMPACT", str_c(meanEstimate, "±", sdEstimate), meanEstimate |> as.character()),
+         frequency = case_when(study == "IMPACT" ~ usedInNModels / n.impact,
+                                         study == "PROFILE" ~ usedInNModels / n.profile,
+                                         TRUE ~ NA),
+         selection_frequency = round(frequency * 100, digits = 0) |> str_c("%")) |> 
+  ungroup() |> 
+  filter(feature != "(Intercept)")
+  
+```
+
+We filter by 95% selection (present in >=95% of models).
+
+```{r}
+# feat.impact95 <- 
+#   feat |> 
+#   filter(study == "IMPACT", frequency > 0.95) |> 
+#   select(feature, coefficient, selection_frequency)
+# 
+# feat.impact95 |> 
+#   write_tsv("../results/IMPACT95.tsv")
+# 
+# feat.impact95$feature
+# 
+# feat |> 
+#   filter(study == "PROFILE",
+#          feature %in% feat.impact95$feature) |>
+#   mutate(feature = factor(feature, feat.impact95$feature)) |> 
+#   arrange(feature) |> 
+#   select(feature, coefficient, selection_frequency) |> 
+#   write_tsv("../results/IMPACT95_PROFILE.tsv")
+```
+
+Make a version that's nice to look at in excel for supplementary.
+
+```{r}
+feat.pivot <- 
+  feat |> 
+  mutate(frequency = frequency |> round(2)) |> 
+  select(study, feature, meanEstimate, meanEstimateAbsolute, frequency) |> 
+  pivot_wider(id_cols = feature, names_from = study, values_from = c(meanEstimate, meanEstimateAbsolute, frequency))
+
+feat.pivot |> 
+  arrange(desc(meanEstimateAbsolute_IMPACT)) |> 
+  select(-contains("Absolute")) |> 
+  select(feature, contains("IMPACT"), contains("PROFILE")) |> 
+  write_tsv("../results/allFeatures_IMPACT_sorted.tsv")
+
+feat.pivot |> 
+  arrange(desc(meanEstimateAbsolute_PROFILE)) |> 
+  select(-contains("Absolute")) |> 
+  select(feature, contains("IMPACT"), contains("PROFILE")) |> 
+  write_tsv("../results/allFeatures_PROFILE_sorted.tsv")
+```
+
+
+

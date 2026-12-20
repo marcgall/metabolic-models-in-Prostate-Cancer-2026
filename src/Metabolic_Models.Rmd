@@ -1,0 +1,3423 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+## Setup
+
+```{r, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(tidymodels)
+library(caret)
+library(ggvenn)
+library(pROC)
+library(ggpubr)
+library(themis)
+```
+
+```{r}
+output_folder <- "../results"
+
+if (!dir.exists(output_folder)) {
+  dir.create(output_folder)
+}
+```
+
+### Data
+
+Load metabolic data.
+
+```{r}
+combined_data <-  read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+There is a single NA value in Spermidine / Putrescine; we impute by median.
+
+```{r}
+# impute <-
+#   combined_data$`Spermidine / Putrescine` %>% median(na.rm = TRUE)
+# 
+# combined_data <-
+#   combined_data %>% mutate(`Spermidine / Putrescine` = case_when(
+#     is.na(`Spermidine / Putrescine`) ~ impute,
+#     TRUE ~ `Spermidine / Putrescine`
+#   ))
+#
+# write_tsv("../data/combined_data.tsv")
+```
+
+Handle duplicate sample IDs.
+
+```{r}
+dups <- 
+  combined_data %>% 
+  filter(ID %>% duplicated()) %>% 
+  select(ID) %>% 
+  pull()
+
+#Dropping the oldest sample
+dups_to_drop <- 
+  combined_data %>% 
+  filter(ID %in% dups) %>% 
+  select(ID, Date) %>% 
+  #filter(!is.na(Date)) %>% 
+  mutate(Date_format = as.Date(Date, "%d_%m_%Y")) %>% 
+  arrange(ID, Date_format) %>% 
+  distinct(ID, .keep_all = T)
+
+combined_data <- 
+  combined_data %>% 
+  anti_join(dups_to_drop, join_by("ID", "Date"))
+```
+
+Separately, making a set for running without deduplication (LOPO):
+
+```{r}
+combined_data_nodedup <- read_tsv("../data/combined_data.tsv") %>% 
+  mutate(PrCaDiagnosed = factor(PrCaDiagnosed, levels = c("0", "1")))
+```
+
+Adding BMI; imputing if unavailable.
+
+```{r}
+combined_data_nodedup <- 
+  combined_data_nodedup %>% 
+  mutate(BMI = case_when(!is.na(Height) & !is.na(Weight) ~ Weight / (Height ^ 2),
+                          TRUE ~ NA_real_))
+
+print("Missing BMI values:")
+combined_data_nodedup$BMI |> is.na() |> sum()
+
+impute_BMI <-
+  combined_data_nodedup$BMI %>% median(na.rm = TRUE)
+
+combined_data_nodedup <-
+  combined_data_nodedup %>%
+  mutate(
+    BMI = case_when(is.na(BMI) ~ impute_BMI, TRUE ~ BMI),
+    BRCA_Status = factor(BRCA_Status, levels = c("BRCA-", "BRCA+"))
+  )
+```
+
+Separate clinical data
+
+```{r}
+clin_data <- 
+  combined_data %>% 
+  select(1:23, BRCA_Status)
+```
+
+List of features
+
+```{r}
+metabolite_meta <- read_csv("data/metaboliteinfo.csv")
+metabolite_cols <- metabolite_meta$metabolitename
+```
+
+Risk scores:
+
+```{r}
+risk_scores <- 
+  readxl::read_excel("../data/Risk_Scores.xlsx")
+
+risk_cleaned <- 
+  risk_scores %>% 
+  filter(StudyID != "RGH0045") %>% #Known problematic duplicate
+  distinct(StudyID, .keep_all = TRUE) %>%
+  arrange(desc(prs451_444)) %>% 
+  distinct(StudyID, .keep_all = TRUE) %>% 
+  select(StudyID, prs451_444, prs451_444_pc, prs451_444_rr)
+
+risk_combined <- 
+  risk_cleaned %>% 
+  mutate(Prediction = if_else(prs451_444_pc >= 90, 1, 0) %>% as.factor(),
+         Prediction_Probability = prs451_444_pc / 100) %>% 
+  left_join(clin_data, join_by(StudyID == ID), relationship = "one-to-one")
+```
+
+
+## Functions
+
+Set up functions to run the model building on multiple datasets without copying code.
+
+
+### Version 3
+
+```{r}
+## For testing:
+#
+# df <- combined_data %>%
+#   filter(Study == "IMPACT") %>%
+#   select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+# 
+# #PrCaDiagnosed as the outcome and ID as ID is hardcoded.
+# splits <-
+#       df %>%
+#       initial_split(strata = PrCaDiagnosed)
+
+train_model <- function(data_split,
+                        study_tag,
+                        dataset_tag,
+                        model_tag,
+                        output_folder,
+                        seed = 1,
+                        upsample = TRUE) {
+  output_path <-
+    str_c(study_tag, dataset_tag, model_tag, sep = "_") %>%
+    str_c(output_folder, ., sep = "/")
+  
+  train_data <- training(data_split)
+  test_data <- testing(data_split)
+  
+  set.seed(seed)
+  
+  lr_mod <-
+    logistic_reg(penalty = tune(), mixture = 1) %>%
+    set_engine("glmnet")
+  
+  lr_rec <-
+    recipe(PrCaDiagnosed ~ ., data = train_data) %>%
+    update_role(ID, new_role = "ID") %>%
+    step_normalize(all_numeric_predictors()) %>%  #scales and centers
+    step_nzv(all_numeric_predictors()) %>%  #removes near single-variable predictors
+    step_dummy(all_factor_predictors()) %>% #Handle factors (BRCA)
+    step_smote(PrCaDiagnosed, over_ratio = 1, skip = TRUE)
+  
+  wflow <-
+    workflow() %>%
+    add_model(lr_mod) %>%
+    add_recipe(lr_rec)
+  
+  # Tune the L1 regularization parameter
+  # Create tuning grid:
+  lr_grid <- grid_regular(penalty(),
+                          levels = 30)
+  # Define fold splits.
+  folds <- vfold_cv(train_data, strata = PrCaDiagnosed)
+  
+  res <-
+    wflow %>%
+    tune_grid(
+      resamples = folds,
+      grid = lr_grid,
+      control = control_grid(save_pred = TRUE),
+      #Saving prediction metrics
+      metrics = metric_set(roc_auc)
+    )
+  
+  # Visualize Tuning
+  res %>%
+    collect_metrics() %>%
+    ggplot(aes(x = penalty, y = mean)) +
+    geom_point() +
+    geom_line() +
+    ylab("Area under the ROC Curve") +
+    scale_x_log10(labels = scales::label_number())
+  
+  ggsave(str_c(output_path, "_tuning.png"))
+  
+  # Select best penalty parameter value and finalize the fit.
+  best_pen <-
+    res %>%
+    select_best(metric = "roc_auc")
+  
+  final_wf <-
+    wflow %>%
+    finalize_workflow(best_pen)
+  
+  final_fit <-
+    final_wf %>%
+    last_fit(data_split)
+  
+  #output the final fit model
+  final_fit
+}
+
+
+get_model_predictions <- function(final_fit,
+                                  data_split,
+                                  study_tag,
+                                  dataset_tag,
+                                  model_tag,
+                                  output_folder,
+                                  print_ROC = FALSE) {
+  
+  
+  output_path <-
+    str_c(study_tag, dataset_tag, model_tag, sep = "_") %>%
+    str_c(output_folder, ., sep = "/")
+  
+  if (print_ROC == TRUE) {
+    final_fit %>%
+      collect_predictions() %>%
+      roc_curve(truth = PrCaDiagnosed, .pred_0) %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+    
+    ggsave(str_c(output_path, "_ROC.png"))
+  }
+  
+  #Metrics
+  final_fit %>%
+    collect_metrics() %>%
+    write_tsv(str_c(output_path, "_metrics.tsv"))
+  
+  #Predictions
+  pred <-
+    final_fit %>%
+    collect_predictions() %>%
+    transmute(
+      Prediction_Probability = .pred_1,
+      Prediction = .pred_class,
+      PrCaDiagnosed = PrCaDiagnosed,
+      Correct_Prediction = if_else(.pred_class == PrCaDiagnosed, TRUE, FALSE),
+      rowID = .row
+    )
+  
+  #Replace rowIDs with sample IDs
+  pred <-
+    data_split$data %>%
+    select(ID) %>%
+    mutate(rowID = 1:nrow(data_split$data)) %>%
+    left_join(pred, ., by = join_by(rowID))
+  
+  pred %>%
+    write_tsv(str_c(output_path, "_predictions.tsv"))
+  
+  final_fit %>%
+    extract_workflow() %>%
+    tidy() %>%
+    arrange(estimate) %>%
+    write_tsv(str_c(output_path, "_coefficients.tsv"))
+  
+  pred
+}
+
+get_prediction_stats <- function(pred = predictions,
+                                  study_tag,
+                                  dataset_tag,
+                                  model_tag,
+                                  output_folder) {
+  
+  #Here we assume that pred is encoded with $Prediction, $PrCaDiagnosed, and $Prediction_Probability
+  output_path <-
+    str_c(study_tag, dataset_tag, model_tag, sep = "_") %>%
+    str_c(output_folder, ., sep = "/")
+
+  ## Extract Stats 
+  cm_test <-
+    confusionMatrix(pred$Prediction %>% as.factor(), pred$PrCaDiagnosed %>% as.factor(), "1")
+  cm_test$table %>% 
+    write.table(str_c(output_path, "_ConfMat.txt"))
+  
+  #Get ROC_AUC
+  proc <-
+    roc(pred$PrCaDiagnosed,
+        pred$Prediction_Probability,
+        ci = TRUE)
+  
+  stats_test <-
+    c(cm_test$overall["Accuracy"], cm_test$byClass) %>%
+    enframe() %>%
+    pivot_wider() %>%
+    mutate(
+      "ROC AUC" = proc$auc,
+      "ROC AUC lower" = proc$ci[1],
+      "ROC AUC upper" = proc$ci[3],
+      study = study_tag,
+      dataset = dataset_tag,
+      model = model_tag
+    ) %>% 
+     mutate(
+      "Likelihood Ratio Pos" = Sensitivity / (1 - Specificity),
+      "Likelihood Ratio Neg" = (1 - Sensitivity) / Specificity
+    )
+
+  stats_test %>% 
+    write_tsv(str_c(output_path, "_modelStats.tsv"))
+  
+  stats_test
+}
+
+
+```
+
+## Make Models
+
+### Polygenic Risk Scores
+
+I've commented out the below, as we only need to compare against the 90% threshold that PRS usually uses.
+
+#### IMPACT
+
+```{r}
+### The full set
+# 
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "full_set"
+# model_tag <-  "PRS"
+# output_folder <-  output_folder
+# 
+# ids <- 
+#   combined_data %>% 
+#   filter(Study == study_tag)
+# prs_full <- 
+#   risk_combined %>% 
+#   semi_join(ids, join_by(StudyID == ID))
+# 
+# stats_test <- get_prediction_stats(pred = prs_full,
+#                                   study_tag = study_tag,
+#                                   dataset_tag = dataset_tag,
+#                                   model_tag = model_tag,
+#                                   output_folder = output_folder)
+```
+
+#### PROFILE
+
+```{r}
+# study_tag <-  "PROFILE"
+# dataset_tag <-  "full_set"
+# model_tag <-  "PRS"
+# output_folder <-  output_folder
+# 
+# ids <- 
+#   combined_data %>% 
+#   filter(Study == study_tag)
+# prs_full <- 
+#   risk_combined %>% 
+#   semi_join(ids, join_by(StudyID == ID))
+# 
+# stats_test <- get_prediction_stats(pred = prs_full,
+#                                   study_tag = study_tag,
+#                                   dataset_tag = dataset_tag,
+#                                   model_tag = model_tag,
+#                                   output_folder = output_folder)
+```
+
+#### Repeat Stats for 90% threshold
+
+Here, I will manually change the predictions (using >90 instead of >50 and get stats.)
+
+##### IMPACT
+
+n=155
+
+```{r}
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "full_set"
+# model_tag <-  "PRS_90Tresh"
+# output_folder <-  output_folder
+# 
+# ids <- 
+#   combined_data %>% 
+#   filter(Study == study_tag)
+# prs_full <- 
+#   risk_combined %>% 
+#   semi_join(ids, join_by(StudyID == ID))
+# 
+# #Recoding Prediction:
+# prs_full <- 
+#   prs_full %>%
+#   mutate(Prediction = if_else(Prediction_Probability >= 0.9, 1, 0) %>% factor())
+# 
+# stats_test <- get_prediction_stats(pred = prs_full,
+#                                   study_tag = study_tag,
+#                                   dataset_tag = dataset_tag,
+#                                   model_tag = model_tag,
+#                                   output_folder = output_folder)
+```
+
+##### PROFILE
+
+n=113
+
+```{r}
+# study_tag <-  "PROFILE"
+# dataset_tag <-  "full_set"
+# model_tag <-  "PRS_90Tresh"
+# output_folder <-  output_folder
+# 
+# ids <- 
+#   combined_data %>% 
+#   filter(Study == study_tag)
+# prs_full <- 
+#   risk_combined %>% 
+#   semi_join(ids, join_by(StudyID == ID))
+# 
+# #Recoding Prediction:
+# prs_full <- 
+#   prs_full %>%
+#   mutate(Prediction = if_else(Prediction_Probability >= 0.9, 1, 0) %>% factor())
+# 
+# stats_test <- get_prediction_stats(pred = prs_full,
+#                                   study_tag = study_tag,
+#                                   dataset_tag = dataset_tag,
+#                                   model_tag = model_tag,
+#                                   output_folder = output_folder)
+```
+
+### LOPO (Leave One Patient Out)
+
+Redo the loop so that we train each iteration on everything but ONE patient (instead of one sample); this to enable us to use as much information as possible without introducing dependent samples.
+
+#### IMPACT
+
+rows = 290
+ids = 211
+
+How many (unique) case/controls?
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+df |>
+  distinct(ID, .keep_all = TRUE) |> 
+  count(PrCaDiagnosed)
+```
+
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+
+if (file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+### Old split:
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### IMPACT with PRS
+
+rows = 202
+ids = 155
+
+How many (unique) case/controls?
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+df <- 
+  risk_combined %>% 
+  select(StudyID, prs451_444) %>% 
+  left_join(df, ., join_by(ID == StudyID)) %>% 
+  filter(!is.na(prs451_444))
+df |>
+  distinct(ID, .keep_all = TRUE) |> 
+  count(PrCaDiagnosed)
+```
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+
+df <- 
+  risk_combined %>% 
+  select(StudyID, prs451_444) %>% 
+  left_join(df, ., join_by(ID == StudyID)) %>% 
+  filter(!is.na(prs451_444))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### IMPACT with BMI
+
+rows = 290
+ids = 211
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_BMI"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BMI, all_of(metabolite_cols)) %>% 
+  filter(!is.na(BMI)) #OBS dropping BMI NA
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+### Old split:
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### IMPACT with PRS and BMI
+
+rows = 202
+ids = 155
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_BMI_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BMI, all_of(metabolite_cols)) %>% 
+  filter(!is.na(BMI)) #OBS dropping BMI NA
+
+df <- 
+  risk_combined %>% 
+  select(StudyID, prs451_444) %>% 
+  left_join(df, ., join_by(ID == StudyID)) %>% 
+  filter(!is.na(prs451_444))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### IMPACT with BRCA
+
+rows = 290
+ids = 211
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_BRCA"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BRCA_Status, all_of(metabolite_cols))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+# df <- 
+#   risk_combined %>% 
+#   select(StudyID, prs451_444) %>% 
+#   left_join(df, ., join_by(ID == StudyID)) %>% 
+#   filter(!is.na(prs451_444))
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+##### IMPACT with BRCA and PRS
+
+rows = 202
+ids = 155
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_BRCA_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BRCA_Status, all_of(metabolite_cols))
+
+df <-
+  risk_combined %>%
+  select(StudyID, prs451_444) %>%
+  left_join(df, ., join_by(ID == StudyID)) %>%
+  filter(!is.na(prs451_444))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### IMPACT with BRCA and PRS and BMI
+
+rows = 202
+ids = 155
+
+```{r}
+study_tag <-  "IMPACT"
+dataset_tag <-  "LOOCV_NoDedup_BRCA_PRS_BMI"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BRCA_Status, BMI, all_of(metabolite_cols))
+
+df <-
+  risk_combined %>%
+  select(StudyID, prs451_444) %>%
+  left_join(df, ., join_by(ID == StudyID)) %>%
+  filter(!is.na(prs451_444))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+#### PROFILE
+
+unique IDs = 114
+
+How many (unique) case/controls?
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_NoDedup"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCVNoDedup"
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+df |>
+  distinct(ID, .keep_all = TRUE) |> 
+  count(PrCaDiagnosed)
+```
+
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_NoDedup"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCVNoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(subfolder)) {
+  dir.create(subfolder)
+}
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <-
+  list.files(out, pattern, full.names = TRUE) %>%
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>%
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>%
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>%
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>%
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>%
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <-
+  list.files(out, pattern, full.names = TRUE) %>%
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>%
+  list_rbind()
+
+coef_summary <-
+  coef_list %>%
+  group_by(term) %>%
+  summarise(meanEstimate = mean(estimate)) %>%
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <-
+  coef_list %>%
+  filter(estimate != 0) %>%
+  group_by(term) %>%
+  count() %>%
+  right_join(coef_summary, by = join_by(term)) %>%
+  arrange(desc(n), desc(meanEstimateAbs)) %>%
+  rename(feature = term,
+         usedInNModels = n) %>%
+  select(feature, meanEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+
+coef_out %>%
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### PROFILE with PRS
+
+rows = 113
+
+How many (unique) case/controls?
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+df <-
+  risk_combined %>%
+  select(StudyID, prs451_444) %>%
+  left_join(df, ., join_by(ID == StudyID)) %>%
+  filter(!is.na(prs451_444))
+df |>
+  distinct(ID, .keep_all = TRUE) |> 
+  count(PrCaDiagnosed)
+```
+
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(subfolder)) {
+  dir.create(subfolder)
+}
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, all_of(metabolite_cols))
+
+df <-
+  risk_combined %>%
+  select(StudyID, prs451_444) %>%
+  left_join(df, ., join_by(ID == StudyID)) %>%
+  filter(!is.na(prs451_444))
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <-
+  list.files(out, pattern, full.names = TRUE) %>%
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>%
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>%
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>%
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>%
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>%
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <-
+  list.files(out, pattern, full.names = TRUE) %>%
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>%
+  list_rbind()
+
+coef_summary <-
+  coef_list %>%
+  group_by(term) %>%
+  summarise(meanEstimate = mean(estimate)) %>%
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <-
+  coef_list %>%
+  filter(estimate != 0) %>%
+  group_by(term) %>%
+  count() %>%
+  right_join(coef_summary, by = join_by(term)) %>%
+  arrange(desc(n), desc(meanEstimateAbs)) %>%
+  rename(feature = term,
+         usedInNModels = n) %>%
+  select(feature, meanEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+
+coef_out %>%
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### PROFILE with BMI
+
+LOPO isn't calcuated for regular PROFILE (+PRS) because LOPO is identical to LOOCV when there's no sample dups (as in PROFILE).
+
+n = 114
+
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_BMI"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BMI, all_of(metabolite_cols)) %>% 
+  filter(!is.na(BMI)) #OBS dropping BMI NA
+
+print("Row and patient numbers:")
+nrow(df)
+df$ID %>% unique() %>% length()
+
+set.seed(1)
+
+### Old split:
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### PROFILE with PRS and BMI
+
+rows = 113
+
+```{r}
+study_tag <-  "PROFILE"
+dataset_tag <-  "LOOCV_BMI_PRS"
+model_tag <-  "LogReg"
+output_folder <-  output_folder
+subfolder <- "LOOCV_NoDedup"
+out <- str_c(output_folder, subfolder, sep = "/")
+if (!dir.exists(out)) {
+  dir.create(out)
+}
+
+#Run only if output files do not exist:
+file_check <- 
+  str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+if (!file.exists(file_check)) {
+
+df <- combined_data_nodedup %>%
+  filter(Study == study_tag) %>%
+  select(ID, PrCaDiagnosed, BMI, all_of(metabolite_cols)) %>% 
+  filter(!is.na(BMI)) #OBS dropping BMI NA
+
+df <- 
+  risk_combined %>% 
+  select(StudyID, prs451_444) %>% 
+  left_join(df, ., join_by(ID == StudyID)) %>% 
+  filter(!is.na(prs451_444))
+
+set.seed(1)
+
+# loocv_split <-
+#   df %>%
+#   loo_cv()
+
+# Generate custom split
+IDs <- df$ID %>% unique()
+split_list <- vector(mode = "list", length = length(IDs))
+for (i in 1:length(IDs)) {
+  loop_ID <- IDs[i]
+  
+  train <-
+    df %>%
+    filter(ID != loop_ID)
+  test <-
+    df %>%
+    filter(ID == loop_ID)
+  split_list[i] <-
+    make_splits(x = train,
+                assessment = test) %>%
+    list()
+}
+loocv_split <-
+  tibble(splits = split_list,
+         id = IDs)
+
+j <- length(loocv_split$id)
+#j <- 20
+
+for (i in 1:j) {
+  print(str_c("Training loocv model", i, "of", j, sep = " "))
+  
+  set.seed(i)
+  splits <- loocv_split$splits[[i]]
+  
+  dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+  
+  final_fit <- train_model(
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    seed = 1,
+    upsample = TRUE
+  )
+  
+  predictions <- get_model_predictions(
+    final_fit = final_fit,
+    data_split = splits,
+    study_tag = study_tag,
+    dataset_tag = dataset_tag_indexed,
+    model_tag = model_tag,
+    output_folder = out,
+    print_ROC = FALSE
+  )
+}
+}
+
+#Collect predictions into one file.
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+pred_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+#save this, then collect the performance stats.
+
+collection_dest <- "CollectedStats"
+collection_output <- str_c(output_folder, collection_dest, sep = "/")
+dir.create(collection_output, showWarnings = FALSE)
+
+pred_list %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+
+stats_test <- get_prediction_stats(
+  pred = pred_list,
+  study_tag = study_tag,
+  dataset_tag = dataset_tag,
+  model_tag = model_tag,
+  output_folder = collection_output)
+
+#Generate ROC
+
+pred_list %>% 
+  mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+  roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+      autoplot() +
+      labs(title = str_c(
+        "ROC Curve for the",
+        study_tag,
+        dataset_tag,
+        model_tag,
+        "model",
+        sep = " "
+      ))
+
+str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+    str_c(collection_output, ., sep = "/") %>% 
+  ggsave()
+
+#Collect variable importance
+
+pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+
+coef_list <- 
+  list.files(out, pattern, full.names = TRUE) %>% 
+  imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+  list_rbind()
+
+coef_summary <- 
+  coef_list %>% 
+  group_by(term) %>% 
+  summarise(meanEstimate = mean(estimate),
+            sdEstimate = sd(estimate)) %>% 
+  mutate(meanEstimateAbs = abs(meanEstimate))
+
+coef_out <- 
+  coef_list %>% 
+  filter(estimate != 0) %>% 
+  group_by(term) %>% 
+  count() %>% 
+  right_join(coef_summary, by = join_by(term)) %>% 
+  arrange(desc(n), desc(meanEstimateAbs)) %>% 
+  rename(feature = term,
+         usedInNModels = n) %>% 
+  select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+  
+coef_out %>% 
+  write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+#### Misc Models
+
+##### PRS only
+
+###### IMPACT
+
+```{r}
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "LOOCV_NoDedup_OnlyPRS_NoMetab"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed) #all_of(metabolite_cols)
+# 
+# df <- 
+#   risk_combined %>% 
+#   select(StudyID, prs451_444) %>% 
+#   left_join(df, ., join_by(ID == StudyID)) %>% 
+#   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# j <- 1 #### Here for finding error
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+
+###### PROFILE
+
+n = 113
+
+```{r}
+# study_tag <-  "PROFILE"
+# dataset_tag <-  "LOOCV_NoDedup_OnlyPRS_NoMetab"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed) #all_of(metabolite_cols)
+# 
+# df <- 
+#   risk_combined %>% 
+#   select(StudyID, prs451_444) %>% 
+#   left_join(df, ., join_by(ID == StudyID)) %>% 
+#   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# #j <- 20
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+##### BMI only 
+
+###### IMPACT
+
+n = 290
+
+```{r}
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "LOOCV_NoDedup_OnlyBMI_NoMetab"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed, BMI) %>% 
+#   filter(!is.na(BMI))
+# 
+# # df <- 
+# #   risk_combined %>% 
+# #   select(StudyID, prs451_444) %>% 
+# #   left_join(df, ., join_by(ID == StudyID)) %>% 
+# #   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# #j <- 20
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+
+###### PROFILE
+
+```{r}
+# study_tag <-  "PROFILE"
+# dataset_tag <-  "LOOCV_NoDedup_OnlyBMI_NoMetab"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed, BMI) %>% 
+#   filter(!is.na(BMI))
+# 
+# # df <- 
+# #   risk_combined %>% 
+# #   select(StudyID, prs451_444) %>% 
+# #   left_join(df, ., join_by(ID == StudyID)) %>% 
+# #   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# #j <- 20
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+
+##### BRCA
+
+###### IMPACT
+
+```{r}
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "LOOCV_NoDedup_BRCA"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed, all_of(metabolite_cols), BRCA_Status)
+# 
+# # df <- 
+# #   risk_combined %>% 
+# #   select(StudyID, prs451_444) %>% 
+# #   left_join(df, ., join_by(ID == StudyID)) %>% 
+# #   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# #j <- 20
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+###### IMPACT (BRCA only)
+
+```{r}
+# study_tag <-  "IMPACT"
+# dataset_tag <-  "LOOCV_NoDedup_OnlyBRCA_noMetab"
+# model_tag <-  "LogReg"
+# output_folder <-  output_folder
+# subfolder <- "LOOCV_NoDedup"
+# out <- str_c(output_folder, subfolder, sep = "/")
+# if (!dir.exists(out)) {
+#   dir.create(out)
+# }
+# 
+# #Run only if output files do not exist:
+# file_check <- 
+#   str_c(out, "/", study_tag, "_", dataset_tag, "-1_", model_tag, "_predictions.tsv")
+# if (!file.exists(file_check)) {
+# 
+# df <- combined_data_nodedup %>%
+#   filter(Study == study_tag) %>%
+#   select(ID, PrCaDiagnosed, BRCA_Status)
+# 
+# # df <- 
+# #   risk_combined %>% 
+# #   select(StudyID, prs451_444) %>% 
+# #   left_join(df, ., join_by(ID == StudyID)) %>% 
+# #   filter(!is.na(prs451_444))
+# 
+# set.seed(1)
+# 
+# # loocv_split <-
+# #   df %>%
+# #   loo_cv()
+# 
+# # Generate custom split
+# IDs <- df$ID %>% unique()
+# split_list <- vector(mode = "list", length = length(IDs))
+# for (i in 1:length(IDs)) {
+#   loop_ID <- IDs[i]
+#   
+#   train <-
+#     df %>%
+#     filter(ID != loop_ID)
+#   test <-
+#     df %>%
+#     filter(ID == loop_ID)
+#   split_list[i] <-
+#     make_splits(x = train,
+#                 assessment = test) %>%
+#     list()
+# }
+# loocv_split <-
+#   tibble(splits = split_list,
+#          id = IDs)
+# 
+# j <- length(loocv_split$id)
+# #j <- 20
+# 
+# for (i in 1:j) {
+#   print(str_c("Training loocv model", i, "of", j, sep = " "))
+#   
+#   set.seed(i)
+#   splits <- loocv_split$splits[[i]]
+#   
+#   dataset_tag_indexed <- str_c(dataset_tag, i, sep = "-")
+#   
+#   final_fit <- train_model(
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     seed = 1,
+#     upsample = TRUE
+#   )
+#   
+#   predictions <- get_model_predictions(
+#     final_fit = final_fit,
+#     data_split = splits,
+#     study_tag = study_tag,
+#     dataset_tag = dataset_tag_indexed,
+#     model_tag = model_tag,
+#     output_folder = out,
+#     print_ROC = FALSE
+#   )
+# }
+# }
+# 
+# #Collect predictions into one file.
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_predictions")
+# pred_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+#   list_rbind()
+# 
+# #save this, then collect the performance stats.
+# 
+# collection_dest <- "CollectedStats"
+# collection_output <- str_c(output_folder, collection_dest, sep = "/")
+# dir.create(collection_output, showWarnings = FALSE)
+# 
+# pred_list %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_predictions.tsv"))
+# 
+# stats_test <- get_prediction_stats(
+#   pred = pred_list,
+#   study_tag = study_tag,
+#   dataset_tag = dataset_tag,
+#   model_tag = model_tag,
+#   output_folder = collection_output)
+# 
+# #Generate ROC
+# 
+# pred_list %>% 
+#   mutate(PrCaDiagnosed = as.factor(PrCaDiagnosed)) %>% 
+#   roc_curve(truth = PrCaDiagnosed, Prediction_Probability, event_level = "second") %>%
+#       autoplot() +
+#       labs(title = str_c(
+#         "ROC Curve for the",
+#         study_tag,
+#         dataset_tag,
+#         model_tag,
+#         "model",
+#         sep = " "
+#       ))
+# 
+# str_c(study_tag, dataset_tag, model_tag, "ROC.png", sep = "_") %>%
+#     str_c(collection_output, ., sep = "/") %>% 
+#   ggsave()
+# 
+# #Collect variable importance
+# 
+# pattern <- str_c(study_tag, "_", dataset_tag, "-\\d+_", model_tag, "_coefficients")
+# 
+# coef_list <- 
+#   list.files(out, pattern, full.names = TRUE) %>% 
+#   imap(\(x, idx) read_tsv(x, show_col_types = FALSE) %>% mutate(index = idx)) %>% 
+#   list_rbind()
+# 
+# coef_summary <- 
+#   coef_list %>% 
+#   group_by(term) %>% 
+#   summarise(meanEstimate = mean(estimate),
+#             sdEstimate = sd(estimate)) %>% 
+#   mutate(meanEstimateAbs = abs(meanEstimate))
+# 
+# coef_out <- 
+#   coef_list %>% 
+#   filter(estimate != 0) %>% 
+#   group_by(term) %>% 
+#   count() %>% 
+#   right_join(coef_summary, by = join_by(term)) %>% 
+#   arrange(desc(n), desc(meanEstimateAbs)) %>% 
+#   rename(feature = term,
+#          usedInNModels = n) %>% 
+#   select(feature, meanEstimate, sdEstimate, meanEstimateAbsolute = meanEstimateAbs, usedInNModels)
+#   
+# coef_out %>% 
+#   write_tsv(str_c(collection_output, "/", study_tag, "_", dataset_tag, "_", model_tag, "_coefficients.tsv"))
+```
+
+## Collect Stats
+
+### Model Performance
+
+```{r}
+main_files <- 
+  list.files(output_folder, "modelStats.tsv", full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+collectedStats <- 
+  list.files(str_c(output_folder, "/CollectedStats/"), "modelStats.tsv", full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+summary_stats_out <- 
+  main_files %>% 
+  rbind(collectedStats) %>% 
+  select(dataset, model, study, everything())
+
+summary_stats_out %>% 
+  write_tsv(str_c(output_folder, "/summaryModelStats.tsv"))
+```
+
+### Correlations
+
+```{r}
+correlations <- list.files(str_c(output_folder, "/Correlation/"), "cor.tsv", full.names = TRUE) %>% 
+  map(\(x) read_tsv(x, show_col_types = FALSE)) %>% 
+  list_rbind()
+
+correlations_out <- 
+  correlations %>% 
+  select(study, model, dataset, everything()) %>% 
+  write_tsv(str_c(output_folder, "/summaryCorrelation.tsv"))
+```
+
+## View Summaries
+
+### Model summaries
+
+```{r}
+summary_stats_out <- read_tsv(str_c(output_folder, "/summaryModelStats.tsv"))
+```
+
+```{r}
+repeated_stats_out <-  read_tsv(str_c(output_folder, "/summaryRepeatedModelStats.tsv"))
+```
+
+### Correlations
+
+None of the models showed significant correlation. The main IMPACT model was the closest at 0.13.
+
+```{r}
+correlations_out <- 
+  read_tsv(str_c(output_folder, "/summaryCorrelation.tsv"))
+```
+
+
+## Tables
+
+### Cohort Table
+
+```{r}
+clin_data %>% 
+  mutate(BRCAStatus = case_when(GeneticStatus %>% str_detect("\\+") ~ "BRCA+",
+                                GeneticStatus %>% str_detect("-") ~ "BRCA-",
+                                TRUE ~ NA)) %>% 
+  group_by(Study, PrCaDiagnosed, BRCAStatus, DxGleasonTotal) %>% 
+  summarise(age = mean(AgeAtPSA) %>% round(digits = 1), 
+            age_sd = sd(AgeAtPSA) %>% round(digits = 1),
+            PSA = mean(PSAResult) %>% round(digits = 2), 
+            PSA_sd = sd(PSAResult) %>% round(digits = 2),
+            n = n()) %>% 
+  mutate(age = str_c(age, age_sd, sep = "±"),
+         PSA = str_c(PSA, PSA_sd, sep = "±")) %>% 
+  select(-age_sd, -PSA_sd) %>% 
+  write_tsv(str_c(output_folder, "clin_data.tsv"))
+```
+
+### Model Performance Table
+
+```{r}
+summary_stats_out <- read_tsv(str_c(output_folder, "/summaryModelStats.tsv"))
+
+summary_stats_out %>% 
+  mutate(across(4:20, \(x) round(x, digits = 2))) %>% 
+  mutate(AUROC = str_c(`ROC AUC`, " (", `ROC AUC lower`, "-", `ROC AUC upper`, ")")) %>% 
+  select(dataset, model, study, AUROC, F1, `Likelihood Ratio Pos`, `Likelihood Ratio Neg`) %>% 
+  write_tsv(str_c(output_folder, "/model_performance_manual.tsv"))
+```
+
+
